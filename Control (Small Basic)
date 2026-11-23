@@ -1,4 +1,19 @@
-# smart_water_core.py  ── v5.32-time-q-bridge
+# smart_water_core.py  ── v5.34-stop-delay
+#
+# [v5.34-STOP-DELAY] 실측 기준 잔여 조기 정지(~5%) 보정
+#   STOP_DELAY_PCT만큼 정지 기준 채움률을 뒤로 미룬다 (+면 늦게 정지).
+#   넘침 방지를 위해 정지 기준은 STOP_TRIGGER_MAX_PCT를 넘지 않는다.
+#   ※ 실측 오차에 맞춰 STOP_DELAY_PCT만 조정한다.
+#
+# [v5.33-FSTOP-MED] 조기 정지(5~10%) 수정
+#   원인: f_for_stop(_f_stop_ema)가 raw 검출값에 직접 비대칭 EMA(alpha_up=0.8)를 걸고,
+#         트래킹 모드에서는 하강을 무시 → 사실상 raw의 '최댓값 유지' 필터가 되어
+#         위로 튄 값이 끝까지 남아 fill_pct가 과대 추정되었다.
+#   수정 1: raw → median(FSTOP_MEDIAN_N) → 비대칭 EMA. 트래킹 모드에서도 하강 허용
+#           (FSCORE_ALPHA_DOWN_TRACK).
+#   수정 2: consecutive_stop_hits — 조건 미충족 시 0으로 리셋 (진짜 '연속' 조건).
+#   수정 3: [완료] 로그에 H, stable_f 기준 Level(smo) 추가 (진단용, 제어 영향 없음).
+#   ※ 수정 후 늦게 멈추면 STOP_ADVANCE_PCT를 1.0~2.0으로 올려 보정한다.
 #
 # [v5.32-TIME-Q-BRIDGE] 70% 이후 시간/유량 예측 브릿지 추가
 #   80~90% 고수위 목표에서 주파수 검출이 1800~2000Hz 부근에서 정체될 때,
@@ -10,23 +25,18 @@
 # [v5.31-STAG-LOG] 후반부 '주파수 정체' 진단 로그 추가 (제어/검출 경로 변경 없음)
 #   정체 구간에서 raw / stable_f / f_for_stop 변화율을 콘솔에 찍어
 #   정체 원인이 '검출단계(LPC/FFT)'인지 '후처리(median/EMA)'인지 구분한다.
-#   ※ 동작(제어·검출)은 v5.30과 100% 동일. 로그만 추가.
-#   ※ current_air가 stable_f가 아닌 f_for_stop을 쓰는 주석/동작 불일치는
-#     '동작 변경 없이' 주석만 사실에 맞게 수정 (어느 쪽으로 통일할지는 그래프 확인 후 결정).
 #
-# [v5.30-STABLE-CTRL] 제어 주파수를 stable_f로 변경
-#   current_air = c/(4*stable_f) - k*D  (EMA+median 기반)
-#   f_for_stop(_f_stop_ema)는 그래프 비교용으로만 유지
+# [v5.30-STABLE-CTRL] (주의) 실제 제어 주파수는 f_for_stop(_f_stop_ema)이다.
+#   current_air = c/(4*f_for_stop) - k*D
+#   stable_f는 화면/그래프 및 [완료] 로그의 Level(smo) 비교용
 #
 # [v5.30-PKFLOOR] peak_lock_floor / max_freq_seen spike guard
 #   raw_f_for_reg > last * SPIKE_RATIO_THRESHOLD 시 갱신 차단
 #   spike 오염으로 stable_f가 높게 플로어되는 문제 수정
 #
-# [v5.29-ASYM-EMA] f_for_stop 비대칭 EMA (비교용)
-#   raw_f_for_reg 기반으로 직접 EMA 적용 (raw_stop_buffer / _compute_f_for_stop 제거)
+# [v5.29-ASYM-EMA] f_for_stop 비대칭 EMA
 #   상승 시: alpha_up  (빠르게 반영)
-#   하강 시: alpha_down (아주 조금만 반영)
-#   → 실제 주파수 상승을 즉시 추적하면서, 일시 dropout/spike 하강에 강건
+#   하강 시: alpha_down (조금만 반영)  ※ v5.33부터 median 입력 + 트래킹 중 하강 허용
 #
 # [v5.28-FILL-RATE] fill_pct 상방향 속도 제한
 #   물리적 최대: Q/A × 청크시간 / 컵높이 ≈ 0.25%/청크 (소형 기준)
@@ -40,7 +50,7 @@
 # [v5.25-SPIKE-UNI] spike gate 단방향화 + 초반 완화
 # [v5.25-SNR] 노이즈 플로어 추적 + SNR 체크
 #
-# [v5.27-FLOW-RATE] 실측 유량 반영 (FLOW_RATE=18)
+# [v5.27-FLOW-RATE] 실측 유량 반영
 # [v5.26-DYN-Q-CAP] dynamic_Q 상한을 FLOW_RATE로 제한
 # [v5.32-DH-RECAL] D 역산용 유효 유량 / H 보정량 선택
 #
@@ -523,7 +533,9 @@ END_CORRECTION_K = 0.35
 
 # ── 제어 파라미터 ────────────────────────────────────────────────────
 TARGET_FILL_PCT         = 70.0
-STOP_ADVANCE_PCT        = 0.0
+STOP_ADVANCE_PCT        = 0.0    # [v5.33] 수정 후 늦게 멈추면 1.0~2.0으로 보정
+STOP_DELAY_PCT          = 5.0    # [v5.34] 실측 조기 정지 보정량(%). +면 늦게 정지
+STOP_TRIGGER_MAX_PCT    = 98.0   # [v5.34] 정지 기준 상한(%) — 넘침 방지
 STOP_OFFSET_HZ          = 0
 DIAMETER_SCALE          = 1.0
 CALC_START_TIME         = 6.0
@@ -596,7 +608,11 @@ NOISE_FLOOR_PCTILE = 70
 
 # ── [v5.29-ASYM-EMA] f_for_stop 비대칭 EMA ──────────────────────────
 FSCORE_ALPHA_UP   = 0.80   # 상승 반영 속도 (새 값 80% 즉시 반영)
-FSCORE_ALPHA_DOWN = 0.05   # 하강 반영 속도 (거의 안 내려감)
+FSCORE_ALPHA_DOWN = 0.05   # 하강 반영 속도 (트래킹 전)
+
+# ── [v5.33-FSTOP-MED] f_for_stop 입력 median + 트래킹 중 하강 허용 ────
+FSTOP_MEDIAN_N          = 5     # raw 5청크(~0.46s) median으로 단발/2연속 spike 제거
+FSCORE_ALPHA_DOWN_TRACK = 0.30  # 트래킹 모드 하강 반영 속도 (기존: 하강 무시 → 과대값 고착)
 
 # ── 주파수 탐색 범위 ─────────────────────────────────────────────────
 FREQ_MAX_LIMIT           = 3000
@@ -700,12 +716,13 @@ HP_SOS = signal.butter(4, 150, 'hp', fs=SAMPLE_RATE, output='sos')
 history_time          = []
 history_freq          = []           # stable_f: 화면/그래프 기준 스무딩 주파수
 history_detected_freq = []           # detected_f: EMA/median 이전 1차 검출 주파수
-history_stop_freq     = []           # f_for_stop: 비대칭 EMA 기반 제어용 주파수
+history_stop_freq     = []           # f_for_stop: median+비대칭 EMA 기반 제어용 주파수
 reg_time_buffer       = deque(maxlen=200)
 reg_inv_freq_buffer   = deque(maxlen=200)
 diameter_candidates   = deque(maxlen=DIAM_CAND_MAXLEN)
 freq_buffer           = deque()
 _f_stop_ema           = 0.0          # [v5.29-ASYM-EMA] 비대칭 EMA 상태값
+_f_stop_raw_buf       = deque(maxlen=FSTOP_MEDIAN_N)  # [v5.33-FSTOP-MED] raw median 버퍼
 
 is_filling              = False
 filling_start_time      = 0.0
@@ -1405,6 +1422,7 @@ def _reset_filling_state() -> None:
     global init_air_len_cm, _eff_target_air_cm
     global peak_lock_floor, init_stable_buffer
     global dynamic_Q, _f_stop_ema
+    global _f_stop_raw_buf
     global last_stop_elapsed_sec, last_raw_stop_freq, last_decision_freq, last_decision_fill_pct
     global last_detected_f, last_f_for_stop
     global last_d_locked_cm, last_d_candidate_median, last_d_candidate_mad
@@ -1420,6 +1438,7 @@ def _reset_filling_state() -> None:
         calibration_done        = False
         freq_buffer             = deque()
         _f_stop_ema             = 0.0    # [v5.29-ASYM-EMA]
+        _f_stop_raw_buf         = deque(maxlen=FSTOP_MEDIAN_N)  # [v5.33-FSTOP-MED] 런마다 초기화
         last_stop_elapsed_sec   = 0.0
         last_raw_stop_freq      = 0.0
         last_decision_freq      = 0.0
@@ -1508,6 +1527,7 @@ def audio_callback(indata, frames, time_info, status):
     global init_air_len_cm, _eff_target_air_cm
     global peak_lock_floor, init_stable_buffer
     global dynamic_Q, _f_stop_ema
+    global _f_stop_raw_buf
     global last_stop_elapsed_sec, last_raw_stop_freq, last_decision_freq, last_decision_fill_pct
     global last_detected_f, last_f_for_stop
     global last_d_locked_cm, last_d_candidate_median, last_d_candidate_mad
@@ -1646,19 +1666,24 @@ def audio_callback(indata, frames, time_info, status):
         consecutive_loss_count = 0
         raw_f_for_reg = float(detected_f)   # EMA 이전 raw 주파수
 
-        # 변경
-        if _f_stop_ema <= 0:
-            _f_stop_ema = raw_f_for_reg
-        elif raw_f_for_reg >= _f_stop_ema:
-            _f_stop_ema = (_f_stop_ema * (1 - FSCORE_ALPHA_UP)
-                           + raw_f_for_reg * FSCORE_ALPHA_UP)
-        else:
-            if not tracking_mode:                                # 트래킹 전: 조금 내려감
-                _f_stop_ema = (_f_stop_ema * (1 - FSCORE_ALPHA_DOWN)
-                               + raw_f_for_reg * FSCORE_ALPHA_DOWN)
-            # 트래킹 모드 진입 후: 하강 무시 → 현재값 유지 (단조 증가)
+        # ── [v5.33-FSTOP-MED] f_for_stop: raw → median → 비대칭 EMA ──
+        #   기존(v5.29~v5.32): raw에 직접 alpha_up=0.8, 트래킹 중 하강 무시
+        #     → 위로 튄 raw가 그대로 고착되어 fill_pct 과대 → 5~10% 조기 정지
+        #   변경: median으로 단발 spike를 먼저 제거하고, 트래킹 중에도 하강을 허용
+        _f_stop_raw_buf.append(raw_f_for_reg)
+        f_stop_in = float(np.median(_f_stop_raw_buf))    # 단발/2연속 spike 제거
 
-        f_for_stop_plot = _f_stop_ema   # 그래프 비교용
+        if _f_stop_ema <= 0:
+            _f_stop_ema = f_stop_in
+        elif f_stop_in >= _f_stop_ema:
+            _f_stop_ema = (_f_stop_ema * (1 - FSCORE_ALPHA_UP)
+                           + f_stop_in * FSCORE_ALPHA_UP)          # 상승: 빠르게 추적
+        else:
+            a_down = FSCORE_ALPHA_DOWN_TRACK if tracking_mode else FSCORE_ALPHA_DOWN
+            _f_stop_ema = (_f_stop_ema * (1 - a_down)
+                           + f_stop_in * a_down)                   # 하강: 과대값이 남지 않도록 복귀
+
+        f_for_stop_plot = _f_stop_ema   # 제어 + 그래프용
 
         # ── [v5.30-PKFLOOR] spike 감지 플래그 ───────────────────────
         # raw_f_for_reg가 직전 추적값의 SPIKE_RATIO_THRESHOLD 배 초과 → spike
@@ -1882,7 +1907,7 @@ def audio_callback(indata, frames, time_info, status):
                     elif raw_f_for_reg >= _init_f * 4.0:
                         print(f'\n[D진단] ⚠ raw_f({raw_f_for_reg:.0f}) ≥ init_f({_init_f:.0f})*4.0 → 배음 의심, 제외')
 
-        # ── 9단계: 정지 판단 [v5.30-STABLE-CTRL] ────────────────────
+        # ── 9단계: 정지 판단 ─────────────────────────────────────────
         with lock:
             _tf2      = float(target_freq)
             _cd       = bool(calibration_done)
@@ -1890,17 +1915,14 @@ def audio_callback(indata, frames, time_info, status):
             _init_air = float(init_air_len_cm)
 
         if filling_elapsed > CONTROL_START_TIME and _cd and stable_f > 0:
-            # [v5.30-STABLE-CTRL] 제어 주파수 = stable_f (EMA+median)
-            # f_for_stop(_f_stop_ema)는 로그/그래프 비교용으로만 유지
+            # [v5.33] 실제 제어 주파수 = f_for_stop (raw → median → 비대칭 EMA)
+            #   stable_f는 [완료] 로그의 Level(smo) 비교용
             f_for_stop = float(_f_stop_ema) if _f_stop_ema > 0 else stable_f
 
             with lock:
                 last_raw_stop_freq = f_for_stop
-                last_decision_freq = stable_f    # 실제 제어 기준 주파수
+                last_decision_freq = stable_f    # 비교용 (stable_f)
 
-            # [주의/v5.31] 헤더의 'stable_f 제어' 주석과 달리 실제 제어는 f_for_stop을 사용한다.
-            #   동작은 v5.30과 동일하게 유지(변경 금지) — 그래프(검증법 참고)로 어느 신호가
-            #   후반부 상승을 가장 잘 따라가는지 확인한 뒤, 한쪽으로 통일할 것.
             current_air = SOUND_SPEED / (4 * f_for_stop) - END_CORRECTION_K * _cur_d2
             with lock:
                 last_current_air = float(current_air)
@@ -2020,12 +2042,14 @@ def audio_callback(indata, frames, time_info, status):
 
                 zone_adv      = _get_zone_advance()
                 bridge_adv    = BRIDGE_STOP_ADVANCE_PCT if bridge_used else 0.0
-                total_advance = STOP_ADVANCE_PCT + zone_adv + bridge_adv
-                trigger       = (fill_pct >= TARGET_FILL_PCT - total_advance)
+                # [v5.34] STOP_DELAY_PCT만큼 정지 기준을 늦추고, 상한으로 넘침 방지
+                total_advance  = STOP_ADVANCE_PCT + zone_adv + bridge_adv - STOP_DELAY_PCT
+                stop_threshold = min(TARGET_FILL_PCT - total_advance, STOP_TRIGGER_MAX_PCT)
+                trigger        = (fill_pct >= stop_threshold)
             else:
                 fill_pct      = 0.0
                 zone_adv      = 0.0
-                total_advance = STOP_ADVANCE_PCT
+                total_advance = STOP_ADVANCE_PCT - STOP_DELAY_PCT
                 trigger       = False
                 with lock:
                     last_decision_fill_pct = 0.0
@@ -2035,8 +2059,8 @@ def audio_callback(indata, frames, time_info, status):
             with lock:
                 if trigger:
                     consecutive_stop_hits += 1
-                elif consecutive_stop_hits > 0:
-                    consecutive_stop_hits = max(0, consecutive_stop_hits - 1)
+                else:
+                    consecutive_stop_hits = 0   # [v5.33] 진짜 '연속' 조건 (기존: -1 감소)
                 _hits = int(consecutive_stop_hits)
 
             if current_time - last_print_time >= PRINT_INTERVAL:
@@ -2045,7 +2069,7 @@ def audio_callback(indata, frames, time_info, status):
                 fin_str    = '[F]' if in_final        else '   '
                 bar_len    = min(_hits, STOP_TRIGGER_COUNT)
                 bar        = '#' * bar_len + '-' * (STOP_TRIGGER_COUNT - bar_len)
-                adv_str    = f' adv:{total_advance:+.0f}%' if zone_adv != 0 else ''
+                adv_str    = f' adv:{total_advance:+.0f}%' if total_advance != 0 else ''  # [v5.34]
                 dscale_now = _get_diam_ema_scale(_cur_d2, fill_pct if _init_air > 0 else 0.0)
                 if _init_air > 0:
                     print(
@@ -2066,8 +2090,11 @@ def audio_callback(indata, frames, time_info, status):
                 last_print_time = current_time
 
             if _hits >= STOP_TRIGGER_COUNT:
-                print(f'\n[완료] 목표 도달! D:{_cur_d2:.4f}cm'
-                      f' | Level:{fill_pct:.1f}%'
+                # [v5.33] 진단용: stable_f 기준 채움률도 함께 출력 (제어 영향 없음)
+                _air_smo  = SOUND_SPEED / (4 * stable_f) - END_CORRECTION_K * _cur_d2
+                _fill_smo = (1.0 - _air_smo / _init_air) * 100.0 if _init_air > 0 else 0.0
+                print(f'\n[완료] 목표 도달! D:{_cur_d2:.4f}cm H:{_init_air:.2f}cm'
+                      f' | Level(ema):{fill_pct:.1f}% Level(smo):{_fill_smo:.1f}%'
                       f' | adv:{total_advance:+.0f}%'
                       f' | smo:{stable_f:.0f}Hz ema:{f_for_stop:.0f}Hz'
                       f' | L:{current_air:.2f}cm')
