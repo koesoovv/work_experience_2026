@@ -84,7 +84,7 @@ PUMP_TARGET_V = 8.3# 목표 환산 평균 전압; 펌프 단자 DC 실측값은 
 PUMP_PWM_HZ = 1000.0  # lgpio 소프트웨어 타이밍 PWM
 VALVE_LEAD_S = 0.1  # 밸브를 먼저 열고 펌프를 켤 때까지 대기
 VALVE_TAIL_S = 0.1  # 정상 완료 시 펌프 OFF 후 밸브를 닫을 때까지 대기
-MAX_RUN_S = 30.0  # 테스트 코드의 최대 운전 시간; 0은 제한 해제
+MAX_RUN_S = 35.0  # 테스트 코드의 최대 운전 시간; 0은 제한 해제
 LOOP_SECONDS = 0.005  # STOP/상태 전이 확인 주기; OS에 따른 지연은 별도
 
 FLOW_PULSES_PER_LITRE = 1941.5# YF-S402B 초기값; 실측 보정 필요
