@@ -14,6 +14,10 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import smart_water_core as core
 from csv_logger import save_to_csv
+import experiment_recorder as exp_rec
+from user_kiosk_gui import FillLevelDisplay
+
+DISPLAY_LEVEL_CORRECTION = True  # 이 GUI만 적용. True: 수위 표시 보정, False: 기존 표시
 
 
 def run_kiosk_gui(on_ready=None):
@@ -45,18 +49,41 @@ def run_kiosk_gui(on_ready=None):
     init_air_var    = ctk.StringVar(value='초기 공기층(용기 높이) : - cm')
     hit_var         = ctk.StringVar(value=f'확신(Hits) : 0/{core.STOP_TRIGGER_COUNT}')
     voice_level_var = ctk.StringVar(value='🎤 음성 목표 수위 : - %')  # 음성 설정 수위 표시
+    trial_var       = ctk.StringVar(value='Trial : 대기')
+    hardware_var    = ctk.StringVar(value='INA219 측정 대기')
 
     def set_status(s: str):
         status_var.set(s)
         print(f'\n[GUI] {s}')
 
+    def _optional_float(entry):
+        text = entry.get().strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+    smooth_level = FillLevelDisplay()
     _pending_save = [None]
 
-    def gui_on():
+    def gui_on(expected_generation=None):
+        nonlocal smooth_level
         with core.lock:
             if core.is_filling:
                 return
 
+        # 실측값을 입력하지 않아도 이전 실험을 빈 실측값으로 마감하고 다음 급수를 허용한다.
+        rec_status = exp_rec.get_status()
+        if rec_status.get('pending'):
+            try:
+                exp_rec.finalize_trial(core, actual_fill_pct=None)
+            except Exception as e:
+                print(f'\n[REC 실측값 생략 처리 오류] {e}')
+                exp_rec.abort_trial()  # 기록 오류는 다음 급수를 막지 않는다.
+
+        smooth_level = FillLevelDisplay()
         line_freq.set_data([], [])
         line_detected.set_data([], [])
         line_stop.set_data([], [])
@@ -80,47 +107,47 @@ def run_kiosk_gui(on_ready=None):
         except Exception:
             pass
 
-        core.ensure_audio_stream()
-        core.start_filling_local()
-        set_status('배경 소음 측정 중... (1초 후 펌프 작동)')
+        cup_name = cup_name_entry.get().strip() or 'unknown'
+        cup_h = _optional_float(cup_height_entry)
+        cup_top_d = _optional_float(cup_top_d_entry)
+        cup_bottom_d = _optional_float(cup_bottom_d_entry)
 
-        def delayed_pump_on():
-            time.sleep(core.NOISE_CALIBRATION_TIME + 0.1)
-            with core.lock:
-                still = bool(core.is_filling)
-            if still:
-                core.solenoid_on()
-                print('\n>>> [2단계] 소음 측정 완료. 펌프 가동!')
+        try:
+            if not core.start_filling_local(expected_generation=expected_generation):
+                return False
+        except Exception as e:
+            from tkinter import messagebox
+            messagebox.showerror('급수 시작 실패', str(e), parent=app)
+            return False
 
-        threading.Thread(target=delayed_pump_on, daemon=True).start()
+        try:
+            trial_id = exp_rec.start_trial(
+                core,
+                cup_name=cup_name,
+                cup_height_cm=cup_h,
+                cup_top_diameter_cm=cup_top_d,
+                cup_bottom_diameter_cm=cup_bottom_d,
+                code_version='v5.32-time-q-bridge+exp-rec',
+                sample_interval_sec=0.20,
+            )
+            trial_var.set(f'Trial : {trial_id}')
+        except Exception as e:
+            trial_id = None
+            trial_var.set('Trial : 기록 없이 급수 중')
+            print(f'\n[REC 기록 시작 오류] {e}')
+
+        set_status(f'{trial_id or "기록 없음"} → 배경 소음 측정 중...')
+
+        return True
 
     def gui_off():
-        core.solenoid_off()
         core.stop_filling_local(save_result=True)
         set_status('GUI OFF → 주입 종료')
 
     def on_close():
         _pending_save[0] = None
-        core.solenoid_off()
-        try:
-            import voice_module as vm
-            vm._shutdown.set()          # 음성인식 루프 종료 신호
-            vm.stop_dispenser_sound()   # 재생 중인 음원도 정지
-        except Exception:
-            pass
-        try:
-            if core.audio_stream:
-                core.audio_stream.stop()
-                core.audio_stream.close()
-        except Exception:
-            pass
-        try:
-            core.sw_on.close()
-            core.sw_off.close()
-            core.solenoid.close()
-        except Exception:
-            pass
-        app.destroy()
+        exp_rec.abort_trial()
+        core.close_window(app, core.shutdown_gui)
 
     container = ctk.CTkFrame(app, fg_color=C_BG, corner_radius=0)
     container.pack(fill='both', expand=True, padx=20, pady=20)
@@ -142,7 +169,7 @@ def run_kiosk_gui(on_ready=None):
                  ).grid(row=0, column=0, sticky='w')
 
     ctk.CTkLabel(header,
-                 text=f'LPC+LOESS+LSM v9 | SOL:{core.SOLENOID_GPIO} / ON:{core.SW_ON_GPIO} / OFF:{core.SW_OFF_GPIO}',
+                 text=f'LPC+LOESS+LSM v9 | 밸브 BCM {core.SOLENOID_GPIO} / 펌프 {core.PUMP_GPIO} / 유량 {core.FLOW_GPIO} / 시작 {core.SW_ON_GPIO} / 정지 {core.SW_OFF_GPIO}',
                  text_color=C_MUTED,
                  font=ctk.CTkFont(family='Malgun Gothic', size=13)
                  ).grid(row=1, column=0, sticky='w', pady=(6, 0))
@@ -170,10 +197,10 @@ def run_kiosk_gui(on_ready=None):
     gpio_info.grid_columnconfigure(1, weight=1)
 
     for row_i, (label, val) in enumerate([
-        ('제어 방식',   'Raspberry Pi Direct'),
-        ('솔레노이드', f'BCM {core.SOLENOID_GPIO}'),
-        ('ON 스위치',  f'BCM {core.SW_ON_GPIO}'),
-        ('OFF 스위치', f'BCM {core.SW_OFF_GPIO}'),
+        ('제어 방식',   'RPi 5 · INA219 · 10V 환산 PWM'),
+        ('밸브 / 펌프', f'BCM {core.SOLENOID_GPIO} / {core.PUMP_GPIO}'),
+        ('유량 / LED',  f'BCM {core.FLOW_GPIO} / 23·7'),
+        ('시작 / 정지', f'BCM {core.SW_ON_GPIO} / {core.SW_OFF_GPIO}'),
         ('TRIGGER',    'HIGH' if core.RELAY_ACTIVE_HIGH else 'LOW'),
     ]):
         ctk.CTkLabel(gpio_info, text=label, text_color=C_TEXT,
@@ -217,6 +244,8 @@ def run_kiosk_gui(on_ready=None):
     stop_cnt_var   = ctk.IntVar(value=DEFAULT_STOP)
     ctrl_start_var = ctk.DoubleVar(value=DEFAULT_CTRL)
     target_air_var = ctk.DoubleVar(value=DEFAULT_AIR)
+    target_air_label = ctk.StringVar(value=f'{DEFAULT_AIR:.0f}%')
+    target_air_var.trace_add('write', lambda *_: target_air_label.set(f'{target_air_var.get():.0f}%'))
     fmax_var       = ctk.IntVar(value=DEFAULT_FMAX)
     early_ceil_var = ctk.IntVar(value=DEFAULT_ECEIL)
     lock_hint      = ctk.StringVar(value='LOCK 상태: 변경 불가')
@@ -309,7 +338,8 @@ def run_kiosk_gui(on_ready=None):
 
         ctk.CTkLabel(sec, text=label, text_color=C_TEXT,
                      font=('Malgun Gothic', 13, 'bold')).grid(row=0, column=0, sticky='w')
-        ctk.CTkLabel(sec, textvariable=var, text_color=C_MUTED,
+        value_label = target_air_label if var is target_air_var else var
+        ctk.CTkLabel(sec, textvariable=value_label, text_color=C_MUTED,
                      font=('Malgun Gothic', 12)).grid(row=1, column=0, sticky='w', pady=(0, 4))
 
         sl = ctk.CTkSlider(sec, from_=from_, to=to_, number_of_steps=steps,
@@ -381,6 +411,38 @@ def run_kiosk_gui(on_ready=None):
                  text_color=C_GREEN,
                  font=('Malgun Gothic', 16, 'bold')).pack(anchor='w', padx=6)
 
+    # ── 실험 자동 기록 정보 ────────────────────────────────────────
+    exp_info = ctk.CTkFrame(right, fg_color=C_CARD, corner_radius=12)
+    exp_info.pack(fill='x', pady=(0, 8))
+
+    ctk.CTkLabel(exp_info, textvariable=trial_var, text_color=C_NAVY,
+                 font=('Malgun Gothic', 13, 'bold')).grid(
+        row=0, column=0, sticky='w', padx=(4, 10), pady=(2, 4))
+
+    ctk.CTkLabel(exp_info, text='컵 이름', text_color=C_TEXT,
+                 font=('Malgun Gothic', 11, 'bold')).grid(row=0, column=1, padx=(0, 4))
+    cup_name_entry = ctk.CTkEntry(exp_info, width=150, font=('Malgun Gothic', 11))
+    cup_name_entry.insert(0, '250mL_beaker')
+    cup_name_entry.grid(row=0, column=2, columnspan=2, padx=(0, 8), sticky='w')
+
+    ctk.CTkLabel(exp_info, text='H(cm)', text_color=C_TEXT,
+                 font=('Malgun Gothic', 11, 'bold')).grid(row=1, column=1, padx=(0, 4), pady=(0, 3))
+    cup_height_entry = ctk.CTkEntry(exp_info, width=62, placeholder_text='선택',
+                                    font=('Malgun Gothic', 11))
+    cup_height_entry.grid(row=1, column=2, padx=(0, 8), pady=(0, 3))
+
+    ctk.CTkLabel(exp_info, text='상단D', text_color=C_TEXT,
+                 font=('Malgun Gothic', 11, 'bold')).grid(row=1, column=3, padx=(0, 4), pady=(0, 3))
+    cup_top_d_entry = ctk.CTkEntry(exp_info, width=62, placeholder_text='선택',
+                                   font=('Malgun Gothic', 11))
+    cup_top_d_entry.grid(row=1, column=4, padx=(0, 8), pady=(0, 3))
+
+    ctk.CTkLabel(exp_info, text='하단D', text_color=C_TEXT,
+                 font=('Malgun Gothic', 11, 'bold')).grid(row=1, column=5, padx=(0, 4), pady=(0, 3))
+    cup_bottom_d_entry = ctk.CTkEntry(exp_info, width=62, placeholder_text='선택',
+                                      font=('Malgun Gothic', 11))
+    cup_bottom_d_entry.grid(row=1, column=6, padx=(0, 4), pady=(0, 3))
+
     plot_frame = ctk.CTkFrame(right, fg_color=C_CARD, corner_radius=16)
     plot_frame.pack(fill='both', expand=True)
 
@@ -404,17 +466,6 @@ def run_kiosk_gui(on_ready=None):
                                     font=('Malgun Gothic', 12))
     actual_air_entry.pack(side='left', padx=(0, 6))
 
-    ctk.CTkLabel(actual_air_frame, text='컵:',
-                 text_color=C_NAVY,
-                 font=('Malgun Gothic', 12, 'bold')
-                 ).pack(side='left', padx=(4, 4))
-
-    cup_type_entry = ctk.CTkEntry(actual_air_frame, width=105,
-                                  placeholder_text='250mL_beaker',
-                                  font=('Malgun Gothic', 12))
-    cup_type_entry.insert(0, '250mL_beaker')
-    cup_type_entry.pack(side='left', padx=(0, 6))
-
     def on_confirm_save():
         data = _pending_save[0]
         if data is None:
@@ -431,7 +482,7 @@ def run_kiosk_gui(on_ready=None):
         except ValueError:
             fill_pct_input = None
             actual_air = None
-        cup_type = cup_type_entry.get().strip() or 'unknown'
+        cup_name = cup_name_entry.get().strip() or 'unknown'
         save_to_csv(
             data['d'], data['init_f'], data['tf'], data['sf'],
             r2_final=data['r2'],
@@ -443,10 +494,23 @@ def run_kiosk_gui(on_ready=None):
             estimated_stop_air_cm=data.get('stop_air', None),
             init_air_len_cm=data.get('init_air', 0.0),
             actual_fill_pct=fill_pct_input,
-            cup_type=cup_type,
+            cup_type=cup_name,
             target_fill_pct=data.get('target_pct', core.TARGET_FILL_PCT),
             stop_elapsed_sec=data.get('stop_elapsed_sec', None),
         )
+
+        # 자동 실험 로거 최종 저장: Trial summary에 실제 채움률/오차 연결
+        try:
+            saved_trial = exp_rec.finalize_trial(
+                core,
+                actual_fill_pct=fill_pct_input,
+                actual_air_cm=actual_air,
+            )
+            if saved_trial:
+                trial_var.set(f'Trial : {saved_trial} 저장 완료')
+        except Exception as e:
+            print(f'\n[REC 최종 저장 오류] {e}')
+
         _pending_save[0] = None
         actual_air_frame.pack_forget()
         actual_air_entry.delete(0, 'end')
@@ -476,11 +540,22 @@ def run_kiosk_gui(on_ready=None):
 
     def periodic_update():
         try:
+            hw = core.hardware_status()
+            battery = hw.get('battery_v')
+            voltage = f'{battery:.3f}V' if battery is not None else '측정 대기'
+            hardware_var.set(
+                f"배터리 {voltage} | PWM {hw.get('pump_duty_pct', 0):.0f}% | "
+                f"유량 {hw.get('flow_l_min', 0):.3f}L/min | "
+                f"누적 {hw.get('run_volume_ml', 0):.1f}mL | "
+                f"{hw.get('error') or hw.get('voltage_error') or hw.get('phase', '')}")
             with core.lock:
                 d          = float(core.current_diameter)
                 sf         = float(core.last_stable_f)
                 tf         = float(core.target_freq)
                 fill_pct   = float(core.last_fill_pct)
+                filling = core.is_filling
+                target_pct = float(core.TARGET_FILL_PCT)
+                reached = core.last_stop_reason == 'target_reached' and not core.hardware_error
                 hits       = int(core.consecutive_stop_hits)
                 finish     = bool(core.request_finish)
 
@@ -498,12 +573,20 @@ def run_kiosk_gui(on_ready=None):
             f_var.set(f'주파수(F) : {sf:.0f} Hz' if sf > 0 else '주파수(F) : - Hz')
 
             # [PCT] 목표 수위: core.TARGET_FILL_PCT 직접 사용
-            tf_var.set(f'목표(Target) : {core.TARGET_FILL_PCT:.1f} %' if tf > 0 else '목표(Target) : - %')
+            tf_var.set(f'목표(Target) : {core.TARGET_FILL_PCT:.0f} %' if tf > 0 else '목표(Target) : - %')
 
             # [PCT] 현재 수위
-            if init_air_c > 0 and fill_pct > 0:
-                air_var.set(f'수위(Level) : {fill_pct:.1f} %')
-            else:
+            if DISPLAY_LEVEL_CORRECTION and finish and reached:
+                air_var.set(f'수위(Level) : {target_pct:.0f} %')
+            elif (filling or finish) and init_air_c > 0 and fill_pct > 0:
+                if DISPLAY_LEVEL_CORRECTION:
+                    if filling:
+                        smooth_level.update(fill_pct, target_pct, hits, core.STOP_TRIGGER_COUNT)
+                    # 수동·오류 정지는 마지막 화면값을 유지한다.
+                    air_var.set(f'수위(Level) : {int(smooth_level.level)} %')
+                else:
+                    air_var.set(f'수위(Level) : {fill_pct:.0f} %')
+            elif filling:
                 air_var.set('수위(Level) : - %')
 
             if _init_air_fixed[0] is None and init_air_c > 0:
@@ -569,7 +652,15 @@ def run_kiosk_gui(on_ready=None):
             canvas.draw_idle()
 
             if finish:
-                set_status('측정 완료 → 실제 채움률(%) 입력 후 저장')
+                set_status('측정 완료 → 실측값 저장은 선택사항입니다. 바로 다시 시작할 수 있습니다.')
+
+                # 급수 종료 시 시계열/WAV와 core 최종 상태를 먼저 고정 저장
+                try:
+                    finished_trial = exp_rec.capture_finish(core)
+                    if finished_trial:
+                        trial_var.set(f'Trial : {finished_trial} / 실측값 저장 선택')
+                except Exception as e:
+                    print(f'\n[REC 종료 캡처 오류] {e}')
 
                 with core.lock:
                     init_f_save      = float(core.initial_stable_freq)
@@ -614,9 +705,9 @@ def run_kiosk_gui(on_ready=None):
 
     ctk.CTkLabel(footer, textvariable=status_var, text_color=C_MUTED,
                  font=('Malgun Gothic', 14)).pack(anchor='w')
+    ctk.CTkLabel(footer, textvariable=hardware_var, text_color=C_MUTED,
+                 font=('Malgun Gothic', 12)).pack(anchor='w')
 
-    core.sw_on.when_pressed  = gui_on
-    core.sw_off.when_pressed = gui_off
     app.protocol('WM_DELETE_WINDOW', on_close)
     core.solenoid_off()
 
@@ -625,7 +716,6 @@ def run_kiosk_gui(on_ready=None):
         import voice_module as vm
 
         # ON/OFF 콜백
-        vm.register_gui_callbacks(gui_on, gui_off)
 
         # 수위 설정 콜백: 음성으로 수위 설정 시 슬라이더 + 표시 즉시 갱신
         def _on_voice_level(pct: float):
@@ -649,11 +739,13 @@ def run_kiosk_gui(on_ready=None):
             except Exception as e:
                 print(f'\n[GUI] 음성 수위 콜백 오류: {e}')
 
-        vm.register_gui_level_callback(_on_voice_level)
+        core.bind_controls(app, gui_on, gui_off, _on_voice_level, set_status)
 
     except Exception as e:
         print(f'\n[GUI] 콜백 등록 오류 (단독 실행 시 무시): {e}')
 
+    if core._hardware is None:
+        core.bind_controls(app, gui_on, gui_off, lambda pct: None, set_status)
     set_status('GPIO 제어 모드 준비 완료')
     periodic_update()
 
@@ -661,3 +753,4 @@ def run_kiosk_gui(on_ready=None):
         app.after(300, on_ready)  # GUI 초기화 후 음성인식 스레드 시작
 
     app.mainloop()
+
