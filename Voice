@@ -6,21 +6,20 @@ silero-VAD + Google STT + 상태머신
 
 담당:
   - 마이크 입력 / VAD / STT
-  - 상태머신 (SLEEP → 위치 → 급수)
+  - 상태머신 (SLEEP → 명령 → 급수)
   - TTS 출력
-  - ESP32 컵 위치 HTTP 통신
-  - 초음파 도착 감지
-  - 정수기 위치 안내 시 0001.mp3 반복 재생 (도착 시 즉시 정지)
   - 목표 수위 설정 시 smart_water_core.TARGET_FILL_PCT + GUI 반영
 """
 
 import re
 import time
 import os
-import signal
 import asyncio
 import subprocess
+import select
 import shutil
+import tempfile
+import wave
 import collections
 import threading
 import difflib
@@ -31,7 +30,6 @@ import torch
 import edge_tts
 import speech_recognition as sr
 import noisereduce as nr
-import requests
 
 # ════════════════════════════════════════════════════════════════════
 #  설정
@@ -39,7 +37,9 @@ import requests
 
 VOICE_MIC_DEVICE  = None
 VOICE_SAMPLE_RATE = 16000
-VOICE_CHANNELS    = 1
+VOICE_CHANNELS    = 2  # ReSpeaker Lite USB 입력 채널 수
+VOICE_DTYPE       = 'int16'  # 확인된 S16_LE 형식
+VOICE_ALSA_DEVICE = os.environ.get('WATER_VOICE_ALSA_DEVICE', 'plughw:CARD=Lite,DEV=0')
 VAD_CHUNK_MS      = 32
 VAD_CHUNK_SIZE    = int(VOICE_SAMPLE_RATE * VAD_CHUNK_MS / 1000)
 
@@ -58,21 +58,9 @@ NOISE_PROP_DECREASE = 0.25    # noisereduce 강도. 0.35보다 말소리 왜곡�
 VOICE_READ_FAIL_LIMIT = 3     # 마이크 read 연속 실패 시 voice_loop 재시작 유도
 
 COMMAND_TIMEOUT    = 20.0   # 호출어 인식 후 다음 명령 대기 시간
-LOCATION_TIMEOUT   = COMMAND_TIMEOUT  # 기존 코드 호환용
-CUP_FOUND_TIMEOUT  = 35.0
-CUP_POLL_INTERVAL  = 0.5
-ARRIVAL_TIMEOUT    = 40.0
 LEVEL_TIMEOUT      = 20.0
 READY_TIMEOUT      = 20.0
 POUR_LISTEN_SEC    = 2.0
-
-ULTRASONIC_TRIG_GPIO = 20
-ULTRASONIC_ECHO_GPIO = 21
-ARRIVED_DISTANCE_CM  = 30.0
-ARRIVED_CONFIRM_CNT  = 2
-ULTRASONIC_TIMEOUT   = 0.02
-
-CUP_LOCATOR_URL = 'http://192.168.0.51'
 
 USE_TTS      = True
 TTS_VOICE    = 'ko-KR-SunHiNeural'
@@ -81,8 +69,10 @@ TTS_VOLUME   = '+10%'
 TTS_PITCH    = '+0Hz'
 TTS_FILE     = '/tmp/tts_output.mp3'
 TTS_COOLDOWN = 1.0
+TTS_OUTPUT_DEVICE = os.environ.get('WATER_TTS_OUTPUT_DEVICE', '').strip()  # 지정하면 자동 선택보다 우선
+TTS_PLAYBACK_TIMEOUT = 20.0
+_tts_play_lock = threading.Lock()  # 동시 안내가 서로의 음성 파일을 덮어쓰지 않게 한다.
 
-DISPENSER_SOUND_PATH = '/home/kimcapybara/venv/HI/0001.mp3'
 
 DEBUG = True
 
@@ -91,9 +81,7 @@ VOICE_READY_TEXT = '말씀해 주세요'          # 실제로 마이크 입력�
 VOICE_BUSY_TEXT  = '안내 중... 잠시 기다려주세요'  # TTS 재생 중 GUI 표시
 VOICE_PROCESS_TEXT = '인식 중...'           # STT 처리 중 GUI 표시
 
-# ── 정수기 안내 음원 제어 ─────────────────────────────────────────────
-_dispenser_sound_stop = threading.Event()
-_dispenser_proc       = None
+# ── 음성 루프 종료 제어 ─────────────────────────────────────────────
 _shutdown = threading.Event()
 _finish_tts_lock = threading.Lock()      # 급수 완료 TTS 중복 방지용
 _last_finish_tts_time = 0.0              # 마지막 급수 완료 안내 시각
@@ -143,9 +131,6 @@ MODE_SLEEP                  = 'SLEEP'
 MODE_COMMAND                = 'COMMAND'          # 지능형 명령 분기
 MODE_CONFIRM_LEVEL          = 'CONFIRM_LEVEL'    # 수위 확인 대기
 MODE_ASK_LEVEL              = 'ASK_LEVEL'        # 수위 미설정 시 수위 질문
-MODE_WAIT_CUP_FOUND         = 'WAIT_CUP_FOUND'
-MODE_AFTER_CUP_FOUND        = 'AFTER_CUP_FOUND'  # 컵 찾은 뒤 정수기 안내 여부/다음 명령 대기
-MODE_WAIT_DISPENSER_ARRIVAL = 'WAIT_DISPENSER_ARRIVAL'
 MODE_SELECT_LEVEL           = 'SELECT_LEVEL'
 MODE_READY_TO_POUR          = 'READY_TO_POUR'
 MODE_POURING                = 'POURING'
@@ -159,13 +144,6 @@ WAKE_WORDS = [
     '지니', '지니어', '지니 야', '도비야', '우석아', '가희야','세 명','세미','새미','미야',
     '먹고싶다', '마시고싶다', '세미야', '아쿠야', '새미야', '샘이야','샘','쌤이야','덕배야',
 ]
-KW_DISPENSER = ['정수기', '정숙이', '경숙이', '정수경', '저기', '전국이', '정국이','여기']
-KW_CUP       = ['컵', '겁', '껍', 'cup', '터보']
-KW_LOCATION  = [
-    '어디', '위치', '찾아', '안내', '알려', '어딨',
-    '어디야', '어디있', '어디에', '어딘', '어디서',
-    '찾아줘', '알려줘', '안내해', '있어',
-]
 KW_START = [
     '시작', '틀어', '받아', '나와', '줘',
     '시작해', '틀어줘', '받아줘', '나와라',
@@ -175,8 +153,6 @@ KW_START = [
 KW_STOP    = ['멈춰', '정지', '그만', '꺼', '중지', '스톱', 'stop',
               '멈춰줘', '꺼줘', '그만해', '중지해']
 KW_WATER   = ['물', '급수']
-KW_ARRIVAL = ['도착', '왔어', '도착했어', '정수기 왔어',
-               '정수기 도착', '앞이야', '앞에 왔어', '도착 완료']
 KW_CANCEL  = ['취소', '종료', '그만할래', '처음으로', '나가기', '안먹을래', '시발','미친 새끼야',]
 LEVEL_WORD_MAP = {
     '반만': 50, '반절': 50, '절반': 50,
@@ -291,69 +267,13 @@ def log_header(title):
     print(f'  {title}', flush=True)
     print('-' * 60, flush=True)
 
-# ════════════════════════════════════════════════════════════════════
-#  초음파 센서
-# ════════════════════════════════════════════════════════════════════
-
-_GPIO_READY = False
-_trig_pin   = None
-_echo_pin   = None
 
 
-def _init_ultrasonic():
-    global _GPIO_READY, _trig_pin, _echo_pin
-    if _GPIO_READY:
-        return
-    try:
-        from gpiozero import OutputDevice as _OD, InputDevice as _ID
-        _trig_pin   = _OD(ULTRASONIC_TRIG_GPIO, initial_value=False)
-        _echo_pin   = _ID(ULTRASONIC_ECHO_GPIO, pull_up=False)
-        _GPIO_READY = True
-        log_info(f'초음파 GPIO 초기화 완료 (TRIG={ULTRASONIC_TRIG_GPIO}, ECHO={ULTRASONIC_ECHO_GPIO})')
-    except Exception as e:
-        log_info(f'[WARN] 초음파 GPIO 초기화 실패: {e}')
 
 
-def _measure_distance_cm() -> float:
-    if not _GPIO_READY or _trig_pin is None or _echo_pin is None:
-        return 9999.0
-    try:
-        _trig_pin.off()
-        time.sleep(0.000002)
-        _trig_pin.on()
-        time.sleep(0.00001)
-        _trig_pin.off()
-
-        t0 = time.time()
-        while not _echo_pin.value:
-            if time.time() - t0 > ULTRASONIC_TIMEOUT:
-                return 9999.0
-        echo_start = time.time()
-
-        while _echo_pin.value:
-            if time.time() - echo_start > ULTRASONIC_TIMEOUT:
-                return 9999.0
-        echo_end = time.time()
-
-        return round((echo_end - echo_start) * 34300.0 / 2.0, 1)
-    except Exception as e:
-        log_dbg(f'초음파 측정 오류: {e}')
-        return 9999.0
 
 
-def is_dispenser_arrived() -> bool:
-    hit = 0
-    for _ in range(ARRIVED_CONFIRM_CNT):
-        dist = _measure_distance_cm()
-        if DEBUG:
-            log_dbg(f'초음파 거리: {dist:.1f} cm')
-        if dist <= ARRIVED_DISTANCE_CM:
-            hit += 1
-        time.sleep(0.05)
-    arrived = hit >= ARRIVED_CONFIRM_CNT
-    if arrived:
-        log_result('정수기 도착 감지', f'초음파 {hit}/{ARRIVED_CONFIRM_CNT}회 확인')
-    return arrived
+
 
 # ════════════════════════════════════════════════════════════════════
 #  GUI 제어 브릿지
@@ -381,20 +301,14 @@ def voice_start_water():
     with core.lock:
         if core.is_filling:
             log_info('[급수] 이미 급수 중 — 시작 무시')
-            return
-    if _gui_on_cb:
-        _gui_on_cb()
-    else:
-        core.ensure_audio_stream()
-        core.start_filling_local()
-        def _delayed():
-            time.sleep(core.NOISE_CALIBRATION_TIME + 0.1)
-            with core.lock:
-                still = bool(core.is_filling)
-            if still:
-                core.solenoid_on()
-        threading.Thread(target=_delayed, daemon=True).start()
-    log_info('[급수] 시작 요청')
+            return False
+    try:
+        started = bool(_gui_on_cb() if _gui_on_cb else core.start_filling_local())
+    except Exception as e:
+        log_info(f'[급수] 하드웨어 시작 실패: {e}')
+        return False
+    log_info('[급수] 시작 요청' if started else '[급수] 시작 거부 — 하드웨어/GUI 상태 확인')
+    return started
 
 
 def voice_stop_water():
@@ -402,7 +316,6 @@ def voice_stop_water():
     if _gui_off_cb:
         _gui_off_cb()
     else:
-        core.solenoid_off()
         core.stop_filling_local(save_result=True)
     log_info('[급수] 정지 요청')
 
@@ -412,59 +325,100 @@ def is_water_target_reached() -> bool:
     with core.lock:
         return bool(core.request_finish)
 
-# ════════════════════════════════════════════════════════════════════
-#  ESP32 컵 위치 알림
-# ════════════════════════════════════════════════════════════════════
 
-def cup_locator_start():
-    try:
-        r = requests.get(CUP_LOCATOR_URL + '/api/start', timeout=2)
-        log_info(f'컵 위치 알림 시작 요청: {r.status_code}')
-        return r.status_code == 200
-    except Exception as e:
-        log_info(f'컵 위치 알림 시작 실패: {e}')
-        return False
 
-def cup_locator_stop():
-    try:
-        r = requests.get(CUP_LOCATOR_URL + '/api/stop', timeout=2)
-        log_info(f'컵 위치 알림 정지 요청: {r.status_code}')
-        return r.status_code == 200
-    except Exception as e:
-        log_info(f'컵 위치 알림 정지 실패: {e}')
-        return False
 
-def cup_locator_reset():
-    try:
-        r = requests.get(CUP_LOCATOR_URL + '/api/reset', timeout=2)
-        return r.status_code == 200
-    except Exception as e:
-        log_info(f'컵 위치 상태 초기화 실패: {e}')
-        return False
 
-def is_cup_found() -> bool:
-    try:
-        r = requests.get(CUP_LOCATOR_URL + '/api/status', timeout=2)
-        if r.status_code != 200:
-            return False
-        status = r.json()
-        if DEBUG:
-            log_dbg(f'컵 위치 알림 상태: {status}')
-        return bool(status.get('cup_found', False))
-    except Exception as e:
-        log_info(f'컵 위치 상태 확인 실패: {e}')
-        return False
 
 # ════════════════════════════════════════════════════════════════════
 #  TTS + 음원 재생
 # ════════════════════════════════════════════════════════════════════
 
-async def _make_tts(text: str):
+async def _make_tts(text: str, output_path: str):
     comm = edge_tts.Communicate(
         text=text, voice=TTS_VOICE,
         rate=TTS_RATE, volume=TTS_VOLUME, pitch=TTS_PITCH,
     )
-    await comm.save(TTS_FILE)
+    await comm.save(output_path)
+
+
+def _speaker_output_device() -> str:
+    """실제 재생 가능한 ALSA 장치 중 USB 스피커를 우선 선택한다."""
+    if TTS_OUTPUT_DEVICE:
+        return TTS_OUTPUT_DEVICE
+    listing = subprocess.run(
+        ['aplay', '-l'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, timeout=5,
+    )
+    if listing.returncode != 0:
+        raise RuntimeError(f'스피커 목록 확인 실패: {listing.stderr.strip()[-500:]}')
+    candidates = []
+    for line in listing.stdout.splitlines():
+        match = re.match(r'\s*card\s+(\d+):\s+(\S+)\s+\[(.*?)\],\s*device\s+(\d+):\s+(.*)', line, re.I)
+        if not match:
+            continue
+        card_no, card_name, card_label, device_no, detail = match.groups()
+        description = f'{card_name} {card_label} {detail}'.lower()
+        if 'hdmi' in description:
+            priority = 0
+        elif 'respeaker' in description or card_name.lower() == 'lite':
+            priority = 1  # 마이크 내장 카드의 출력은 별도 USB 스피커보다 후순위
+        elif 'usb' in description and ('speaker' in description or 'audio' in description):
+            priority = 3
+        else:
+            priority = 2
+        candidates.append((-priority, int(card_no), f'plughw:{card_no},{device_no}', card_label))
+    if not candidates:
+        raise RuntimeError('ALSA 재생 장치가 없습니다. aplay -l 결과를 확인해 주세요')
+    _, _, device, label = min(candidates)
+    log_info(f'[스피커] 자동 선택: {device} ({label})')
+    return device
+
+
+def _play_tts(audio_path: str, output_device=None):
+    """선택한 USB 출력에 16 kHz/2채널/S16_LE 음성을 재생한다."""
+    if not os.path.isfile(audio_path) or os.path.getsize(audio_path) == 0:
+        raise RuntimeError('재생할 음성 파일이 없거나 비어 있습니다')
+    if shutil.which('ffmpeg') is None or shutil.which('aplay') is None:
+        raise RuntimeError('ffmpeg 또는 aplay 명령이 설치되지 않았습니다')
+    device = output_device or _speaker_output_device()
+    log_info(f'[스피커] 재생 장치: {device}')
+
+    with tempfile.TemporaryDirectory(prefix='water_audio_') as workdir:
+        wav_path = os.path.join(workdir, 'output.wav')
+        converted = subprocess.run(
+            ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+             '-i', audio_path, '-vn', '-ac', '2', '-ar', '16000',
+             '-acodec', 'pcm_s16le', wav_path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, text=True, timeout=TTS_PLAYBACK_TIMEOUT,
+        )
+        if converted.returncode != 0:
+            raise RuntimeError(f'음성 변환 실패: {converted.stderr.strip()[-800:]}')
+        played = subprocess.run(
+            ['aplay', '-q', '-D', device, wav_path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, text=True, timeout=TTS_PLAYBACK_TIMEOUT,
+        )
+        if played.returncode != 0:
+            raise RuntimeError(f'스피커 재생 실패 ({device}): {played.stderr.strip()[-800:]}')
+    return device
+
+
+def test_speaker(output_device=None):
+    """인터넷 없이 같은 출력 경로를 시험한다. 장치 이름을 주면 자동 선택을 건너뛴다."""
+    rate = 16000
+    samples = np.arange(int(rate * 0.5)) / rate
+    tone = (np.sin(2 * np.pi * 660 * samples) * 0.12 * 32767).astype('<i2')
+    with tempfile.TemporaryDirectory(prefix='water_speaker_test_') as workdir:
+        wav_path = os.path.join(workdir, 'speaker_test.wav')
+        with wave.open(wav_path, 'wb') as output:
+            output.setnchannels(2)
+            output.setsampwidth(2)
+            output.setframerate(rate)
+            output.writeframes(np.repeat(tone[:, None], 2, axis=1).tobytes())
+        with _tts_play_lock:
+            return _play_tts(wav_path, output_device=output_device)
 
 
 def _tts_gui_state(text: str):
@@ -508,17 +462,15 @@ def speak(text: str):
         _voice_ready_gui_state(False, '잠시 후 말씀해 주세요')     # cooldown 이후 listen_text에서 ready로 바뀜
         return
     try:
-        asyncio.run(_make_tts(text))
-        subprocess.run(
-            ['ffmpeg', '-y', '-i', TTS_FILE, '-f', 'alsa', 'plughw:4,0'],
-            timeout=15,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if os.path.exists(TTS_FILE):
-            os.remove(TTS_FILE)
+        with _tts_play_lock, tempfile.TemporaryDirectory(prefix='water_tts_') as workdir:
+            audio_path = os.path.join(workdir, 'tts_output.mp3')
+            log_info('[TTS] 음성 파일 생성 중')
+            asyncio.run(_make_tts(text, audio_path))
+            log_info(f'[TTS] 음성 파일 생성 완료 ({os.path.getsize(audio_path)} bytes)')
+            device = _play_tts(audio_path)
+            log_info(f'[TTS] 재생 명령 완료 ({device})')
     except Exception as e:
-        log_info(f'TTS 오류: {e}')
+        log_info(f'[TTS 오류] {type(e).__name__}: {e}')
     finally:
         # 실제 수신 가능 시점은 voice_loop의 TTS_COOLDOWN 이후 collect_speech()가 시작될 때다.
         _voice_ready_gui_state(False, '잠시 후 말씀해 주세요')
@@ -539,11 +491,22 @@ def request_voice_audio_restart(reason: str = 'manual'):
 
 
 def notify_water_finished(source: str = 'gui'):
-    """
-    사용자 GUI 자동 정지에서도 급수 완료 안내를 보장한다.
-    인식률 관련 VAD/STT/전처리 파라미터는 변경하지 않는다.
-    """
+    """장치가 기록한 정지 사유에 맞는 주입 종료 안내를 재생한다."""
     global _last_finish_tts_time
+
+    import smart_water_core as core
+    with core.lock:
+        reason = getattr(core, 'last_stop_reason', '')
+        hardware_error = bool(getattr(core, 'hardware_error', ''))
+
+    if reason == 'voice_stop':
+        return  # 음성 정지 명령 처리부에서 이미 중지를 안내한다.
+    if hardware_error:
+        message = '동작이 멈췄어요. 장치 상태를 확인해 주세요.'
+    elif reason == 'target_reached':
+        message = '완료됐습니다.'
+    else:
+        message = '멈췄어요.'
 
     now = time.time()
     with _finish_tts_lock:
@@ -553,76 +516,20 @@ def notify_water_finished(source: str = 'gui'):
 
     def _worker():
         try:
-            log_info(f'[FINISH_TTS] 급수 완료 안내 요청 ({source})')  # 완료 안내 로그
-            speak('급수가 완료되었습니다')                         # 완료 TTS 출력
+            log_info(f'[FINISH_TTS] 주입 종료 안내 요청 ({source})')
+            speak(message)
         except Exception as e:
             log_info(f'[FINISH_TTS] 오류: {e}')                  # 오류가 나도 음성 루프는 유지
 
     threading.Thread(target=_worker, daemon=True).start()       # GUI 메인 루프를 막지 않음
 
 
-def _play_sound_once(path: str):
-    global _dispenser_proc
-    try:
-        _dispenser_proc = subprocess.Popen(
-            ['ffmpeg', '-y', '-i', path, '-f', 'alsa', 'plughw:4,0'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            preexec_fn=os.setsid,
-        )
-        _dispenser_proc.wait()
-    except Exception as e:
-        log_info(f'[WARN] 음원 재생 실패: {e}')
-    finally:
-        _dispenser_proc = None
 
 
-def action_dispenser_location():
-    """0001.mp3 를 도착할 때까지 반복 재생 (별도 스레드)."""
-    log_result('정수기 위치 안내 실행')
-    _dispenser_sound_stop.clear()
-
-    def _loop():
-        while not _dispenser_sound_stop.is_set():
-            if not os.path.exists(DISPENSER_SOUND_PATH):
-                log_info(f'[WARN] 음원 파일 없음: {DISPENSER_SOUND_PATH}')
-                break
-            _play_sound_once(DISPENSER_SOUND_PATH)
-            if not _dispenser_sound_stop.is_set():
-                time.sleep(0.2)
-
-    threading.Thread(target=_loop, daemon=True).start()
 
 
-def stop_dispenser_sound():
-    """ffmpeg 프로세스를 프로세스 그룹 단위로 즉시 강제 종료."""
-    global _dispenser_proc
-    _dispenser_sound_stop.set()
-
-    proc = _dispenser_proc
-    if proc and proc.poll() is None:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception as e:
-            log_dbg(f'음원 강제 종료 오류: {e}')
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=2)
-        except Exception:
-            pass
-
-    _dispenser_proc = None
-    time.sleep(0.3)
-    log_info('[SOUND] 정수기 안내 음원 즉시 정지')
 
 
-def action_cup_location():
-    log_result('컵 위치 안내 실행')
-    cup_locator_reset()
-    cup_locator_start()
 
 
 def set_water_level(percent: int):
@@ -733,7 +640,10 @@ def collect_speech(stream, vad_model, max_seconds):
                 time.sleep(0.05)
                 continue
 
-            chunk = (data[:, 0] if data.ndim > 1 else data.flatten()).astype(np.float32)
+            samples = data[:, 0] if data.ndim > 1 else data.flatten()
+            chunk = samples.astype(np.float32)
+            if np.issubdtype(samples.dtype, np.integer):
+                chunk /= float(2 ** (np.iinfo(samples.dtype).bits - 1))  # VAD 입력 -1~1
             prob  = vad_model(torch.from_numpy(chunk), VOICE_SAMPLE_RATE).item()
 
             if not speaking:
@@ -831,11 +741,6 @@ def _stt_candidate_score(text):
         score += 80.0
     if detect_stop_command(raw) or detect_stop_command(shown):
         score += 80.0
-    if detect_location_command(raw)[0] != 'UNKNOWN' or detect_location_command(shown)[0] != 'UNKNOWN':
-        score += 60.0
-    if detect_arrival_command(raw) or detect_arrival_command(shown):
-        score += 50.0
-
     level_ok, _, level_reason = detect_level_command(raw)
     shown_level_ok, _, shown_level_reason = detect_level_command(shown)
     if level_ok or shown_level_ok:
@@ -973,14 +878,159 @@ def listen_text(stream, vad_model, max_seconds):
 #  ReSpeaker 자동 감지
 # ════════════════════════════════════════════════════════════════════
 
+def _is_respeaker_name(name):
+    """기존 ReSpeaker 표기와 ALSA의 단독 카드 이름 Lite를 인식한다."""
+    name = str(name).lower()
+    return (any(word in name for word in ('respeaker', 'seeed', 'xmos', 'xu316'))
+            or re.search(r'(?<![a-z0-9])lite(?![a-z0-9])', name) is not None)
+
+
 def find_respeaker_device():
-    keywords = ['respeaker', 'seeed', 'xmos', 'xu316']
     for idx, dev in enumerate(sd.query_devices()):
-        if dev['max_input_channels'] > 0:
-            for kw in keywords:
-                if kw in dev['name'].lower():
-                    return idx, dev['name']
+        if dev.get('max_input_channels', 0) > 0 and _is_respeaker_name(dev.get('name', '')):
+            return idx, dev['name']
     return None, None
+
+
+def _find_alsa_voice_device():
+    """PortAudio 목록이 갱신되지 않아도 ALSA 카드 이름으로 같은 마이크를 찾는다."""
+    configured = str(VOICE_ALSA_DEVICE).strip()
+    if os.environ.get('WATER_VOICE_ALSA_DEVICE', '').strip() or configured != 'plughw:CARD=Lite,DEV=0':
+        if not configured:
+            raise RuntimeError('음성 ALSA 장치 설정이 비어 있습니다')
+        return configured  # 사용자가 명시한 입력 장치는 우선한다.
+    if shutil.which('arecord') is None:
+        raise RuntimeError('ReSpeaker를 찾지 못했고 ALSA 확인용 arecord도 없습니다')
+    result = subprocess.run(
+        ['arecord', '-l'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=3, env={**os.environ, 'LC_ALL': 'C'},
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f'ALSA 녹음 장치 목록 확인 실패: {result.stderr.strip()[-500:]}')
+    for line in result.stdout.splitlines():
+        match = re.match(r'\s*card\s+\d+:\s+(\S+)\s+\[(.*?)\],\s*device\s+(\d+):\s*(.*)', line, re.I)
+        if match:
+            card_id, label, device_no, detail = match.groups()
+            if _is_respeaker_name(f'{card_id} {label} {detail}'):
+                return f'plughw:CARD={card_id},DEV={device_no}'
+    raise RuntimeError(
+        'ReSpeaker 입력 장치를 찾지 못했습니다. USB 데이터 케이블/연결 포트와 arecord -l 결과를 확인하세요. '
+        '재연결 후에도 목록에 없으면 프로그램을 종료하고 재부팅해 주세요.'
+    )
+
+
+def _open_voice_input():
+    """ReSpeaker 또는 명시된 마이크만 열고, 기본 마이크로 잘못 넘어가지 않게 한다."""
+    stream = None
+    manual = VOICE_MIC_DEVICE is not None
+    try:
+        if manual:
+            mic_idx = VOICE_MIC_DEVICE
+            info = sd.query_devices(device=mic_idx, kind='input')
+            mic_name = info['name']
+        else:
+            mic_idx, mic_name = find_respeaker_device()
+            if mic_idx is None:
+                raise RuntimeError('PortAudio 목록에 ReSpeaker가 없습니다')
+            info = sd.query_devices(device=mic_idx, kind='input')
+        max_channels = int(info.get('max_input_channels', 0))
+        if max_channels < VOICE_CHANNELS:
+            raise RuntimeError(f'{mic_name}: 입력 최대 {max_channels}채널, 요청 {VOICE_CHANNELS}채널')
+        sd.check_input_settings(device=mic_idx, channels=VOICE_CHANNELS,
+                                dtype=VOICE_DTYPE, samplerate=VOICE_SAMPLE_RATE)
+        log_info(f'마이크: [{mic_idx}] {mic_name} / {VOICE_CHANNELS}채널')
+        stream = sd.InputStream(
+            samplerate=VOICE_SAMPLE_RATE, channels=VOICE_CHANNELS,
+            dtype=VOICE_DTYPE, device=mic_idx, blocksize=VAD_CHUNK_SIZE,
+        )
+        stream.start()
+        return stream
+    except Exception as exc:
+        if stream is not None:
+            try:
+                stream.close()  # 열기에 실패한 장치의 점유를 먼저 해제한다.
+            except Exception as close_exc:
+                log_info(f'[VOICE_INPUT] 입력 정리 오류: {close_exc}')
+        if manual:
+            raise RuntimeError(f'지정한 음성 마이크 {VOICE_MIC_DEVICE!r}의 입력 설정 확인 실패: {exc}') from exc
+        log_info(f'[VOICE_INPUT] PortAudio 입력 불가: {exc}; ALSA 녹음 장치 확인')
+
+    device = _find_alsa_voice_device()
+    log_info(f'마이크: ALSA {device} / {VOICE_CHANNELS}채널')
+    fallback = _AlsaVoiceStream(device=device)
+    try:
+        fallback.start()
+        return fallback
+    except BaseException:
+        fallback.close()
+        raise
+
+
+
+class _AlsaVoiceStream:
+    """PortAudio가 ReSpeaker를 열지 못할 때 동일한 16 kHz/2채널 PCM을 제공한다."""
+
+    def __init__(self, device=VOICE_ALSA_DEVICE):
+        self.device = device
+        self.process = None
+
+    def start(self):
+        if self.process is not None:
+            raise RuntimeError('ALSA 마이크 스트림이 이미 열려 있습니다')
+        if shutil.which('arecord') is None:
+            raise RuntimeError('ALSA 대체 입력에 필요한 arecord 명령이 없습니다')
+        try:
+            self.process = subprocess.Popen(
+                ['arecord', '-q', '-D', self.device, '-f', 'S16_LE',
+                 '-r', str(VOICE_SAMPLE_RATE), '-c', str(VOICE_CHANNELS), '-t', 'raw'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+            )
+        except OSError as exc:
+            self.process = None
+            raise RuntimeError(f'ALSA 마이크 시작 실패 ({self.device}): {exc}') from exc
+        if self.process.poll() is not None:
+            detail = self.process.stderr.read(2048).decode('utf-8', errors='replace').strip()
+            self.close()
+            raise RuntimeError(f'ALSA 마이크 시작 실패 ({self.device}): {detail}')
+
+    def read(self, frames):
+        if self.process is None or self.process.stdout is None or frames <= 0:
+            raise RuntimeError('ALSA 마이크가 열려 있지 않거나 프레임 수가 잘못되었습니다')
+        needed = int(frames) * VOICE_CHANNELS * 2  # S16_LE: 채널당 2바이트
+        raw = bytearray()
+        while len(raw) < needed:
+            ready, _, _ = select.select([self.process.stdout], [], [], 3.0)
+            if not ready:
+                raise RuntimeError(f'ALSA 마이크 입력 시간 초과 ({self.device})')
+            part = os.read(self.process.stdout.fileno(), needed - len(raw))
+            if not part:
+                detail = ''
+                if self.process.poll() is not None and self.process.stderr is not None:
+                    detail = self.process.stderr.read(2048).decode('utf-8', errors='replace').strip()
+                raise RuntimeError(f'ALSA 마이크 입력 종료 ({self.device}): {detail}')
+            raw.extend(part)
+        pcm = np.frombuffer(raw, dtype='<i2').reshape((int(frames), VOICE_CHANNELS))
+        return pcm, False  # sounddevice.InputStream.read와 같은 반환 형식
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=1.0)
+
+    def close(self):
+        if self.process is None:
+            return
+        try:
+            self.stop()
+        finally:
+            for pipe in (self.process.stdout, self.process.stderr):
+                if pipe is not None:
+                    pipe.close()
+            self.process = None
 
 # ════════════════════════════════════════════════════════════════════
 #  명령 판정
@@ -1006,31 +1056,9 @@ def detect_stop_command(text):
 def detect_cancel_command(text):
     return _contains_any(_norm(text), [_norm(k) for k in KW_CANCEL])
 
-def detect_location_command(text):
-    t             = _norm(text)
-    has_dispenser = _contains_any(t, [_norm(k) for k in KW_DISPENSER])
-    has_cup       = _contains_any(t, [_norm(k) for k in KW_CUP])
-    has_location  = _contains_any(t, [_norm(k) for k in KW_LOCATION])
-    if has_cup and not has_dispenser:
-        return 'CUP_LOCATION',       text, 1.0 if has_location else 0.8
-    if has_dispenser and has_location:
-        return 'DISPENSER_LOCATION', text, 1.0
-    if has_dispenser:
-        return 'DISPENSER_LOCATION', text, 0.8
-    return 'UNKNOWN', text, 0.0
-
-def detect_arrival_command(text):
-    return _contains_any(_norm(text), [_norm(k) for k in KW_ARRIVAL])
 
 
-def detect_yes_command(text):
-    """정수기 위치 안내 여부 확인용 긍정 응답 판정."""
-    t = _norm(text)
-    yes_words = [
-        '응', '네', '예', '어', '좋아', '맞아', '맞어', '그래',
-        'ㅇ', '오케이', 'ok', '안내해', '알려줘', '해줘', '시작', '그대로',
-    ]
-    return _contains_any(t, [_norm(k) for k in yes_words])
+
 
 def _validate_level_value(lvl):
     if lvl < 50:
@@ -1046,11 +1074,11 @@ def _validate_level_value(lvl):
 
 def get_level_error_message(reason):
     if reason == 'LOW':
-        return '급수량은 50퍼센트부터 90퍼센트까지 10퍼센트 단위로만 설정할 수 있습니다'
+        return '목표 수위는 50퍼센트부터 90퍼센트까지 10퍼센트 단위로 설정해 주세요.'
     if reason == 'HIGH':
-        return '최대 급수량은 90퍼센트까지만 가능합니다'
+        return '목표 수위는 최대 90퍼센트입니다.'
     if reason in ('NOT_STEP', 'NOT_ALLOWED'):
-        return '급수량은 50, 60, 70, 80, 90퍼센트 중 하나로 설정해 주세요'
+        return '70퍼센트처럼, 목표 수위를 10퍼센트 단위로 말씀해 주세요.'
     return ''
 
 
@@ -1075,6 +1103,7 @@ def detect_pour_start_command(text):
     directs = [
         '물줘', '물따라줘', '물받아줘', '물틀어줘',
         '급수시작', '급수해줘',
+        '주입시작', '주입해줘', '주입해주세요',
         '따라줘', '받아줘',
         '깔아줘', '빨아줘', '깔 아줘', '빨 아줘', '깔아 줘', '빨아 줘',
     ]
@@ -1225,7 +1254,7 @@ def voice_display_text(text):
 def voice_loop():
     """
     지니야 → 네 부르셨나요? → 명령 지능형 분기
-    기존 기능(정수기/컵 위치, 도착 대기, 급수량 선택 등) 모두 유지.
+    새 정수기: 위치 안내 없이 호출어·급수량 선택·시작/정지 사용.
     """
     # silero-VAD는 프로세스당 1회만 로드한다(캐시 재사용).
     # 급수 후 입력 스트림을 재시작해도 무거운 torch.hub.load가 반복되지 않게 한다.
@@ -1239,24 +1268,9 @@ def voice_loop():
     log_info(f'[DIAG] voice_loop 진입 — 활성 인스턴스 수={_vl_count_now}'
              + ('  *** 중복 실행 의심 ***' if _vl_count_now > 1 else ''))
 
-    mic_idx, mic_name = find_respeaker_device()
-    if VOICE_MIC_DEVICE is not None:
-        mic_idx  = VOICE_MIC_DEVICE
-        mic_name = '수동 설정'
-    log_info(f'마이크: [{mic_idx}] {mic_name}' if mic_idx is not None
-             else '마이크: 기본 장치')
-
     def _open_voice_stream():
-        """음성 입력 sounddevice 스트림을 새로 열어 start까지 한다."""
-        s = sd.InputStream(
-            samplerate=VOICE_SAMPLE_RATE,
-            channels=VOICE_CHANNELS,
-            dtype='float32',
-            device=mic_idx,
-            blocksize=VAD_CHUNK_SIZE,
-        )
-        s.start()
-        return s
+        """재시작할 때도 현재 ReSpeaker 입력 장치를 다시 찾는다."""
+        return _open_voice_input()
 
     def _restart_voice_stream(old_stream):
         """기존 스트림을 닫고 새 스트림을 연다. voice_loop는 죽이지 않는다."""
@@ -1272,10 +1286,14 @@ def voice_loop():
         log_info('음성인식 오디오 스트림 재시작(루프 유지)')
         return new_stream
 
-    stream = _open_voice_stream()
+    try:
+        stream = _open_voice_stream()
+    except BaseException:
+        with _voice_loop_count_lock:
+            _voice_loop_active_count = max(0, _voice_loop_active_count - 1)
+        raise  # 입력 장치 열기 실패도 watchdog에 전달하되 활성 개수는 복구한다.
     log_info('음성인식 오디오 스트림 시작')
 
-    _init_ultrasonic()
 
     import smart_water_core as _core
 
@@ -1307,26 +1325,22 @@ def voice_loop():
         with _core.lock:
             already = bool(_core.is_filling)
         if already:
-            tts('이미 급수 중입니다')
+            tts('이미 채우고 있어요.')
             return False
-        voice_start_water()
+        if not voice_start_water():
+            tts('시작이 안 됐어요. 장치 상태를 확인해 주세요.')
+            return False
         if announce:
-            tts('급수를 시작합니다')
+            tts('채우기 시작할게요.')
         change_mode(MODE_POURING)
         return True
 
-    def _start_dispenser_guide():
-        log_result('정수기 위치 안내 시작')
-        tts('정수기 위치를 안내합니다')
-        action_dispenser_location()
-        change_mode(MODE_WAIT_DISPENSER_ARRIVAL)
-
     def _handle_general_command(text):
-        """COMMAND 상태와 컵 찾은 뒤 대기 상태에서 공통으로 쓰는 명령 처리."""
+        """COMMAND 상태의 급수 명령 처리."""
         nonlocal selected_level, voice_confirmed_pct, stt_fail_count
 
         if detect_cancel_command(text):
-            tts('취소합니다')
+            tts('취소했어요.')
             change_mode(MODE_SLEEP)
             return True
 
@@ -1335,23 +1349,11 @@ def voice_loop():
                 filling = bool(_core.is_filling)
             if filling:
                 voice_stop_water()
-                tts('급수를 멈춥니다')
+                tts('멈췄어요.')
                 selected_level = None
                 change_mode(MODE_SLEEP)
             else:
-                tts('현재 급수 중이 아닙니다')
-            return True
-
-        cmd_loc, _, _ = detect_location_command(text)
-        if cmd_loc == 'CUP_LOCATION':
-            log_result('명령 인식: 컵 위치', f'"{voice_display_text(text)}"')
-            tts('컵 위치를 안내합니다.')
-            action_cup_location()
-            change_mode(MODE_WAIT_CUP_FOUND)
-            return True
-        if cmd_loc == 'DISPENSER_LOCATION':
-            log_result('명령 인식: 정수기 위치', f'"{voice_display_text(text)}"')
-            _start_dispenser_guide()
+                tts('지금은 대기 중이에요.')
             return True
 
         level_ok, level, level_reason = detect_level_command(text)
@@ -1365,33 +1367,31 @@ def voice_loop():
             selected_level      = level
             voice_confirmed_pct = level
             set_water_level(selected_level)
-            tts(f'{selected_level}퍼센트로 설정하고 급수를 시작합니다')
+            tts(f'{selected_level}퍼센트까지 채울게요.')
             _do_start_pour(announce=False)
         elif has_water:
             pct = get_target_pct()
             if pct > 0:
-                tts(f'현재 설정된 수위는 {int(pct)}퍼센트입니다. 그대로 하시겠습니까?')
+                tts(f'설정한 대로 {int(pct)}퍼센트까지 채울까요?')
                 change_mode(MODE_CONFIRM_LEVEL)
             else:
-                tts('목표 수위가 설정되지 않았습니다. 몇 퍼센트로 채워드릴까요?')
+                tts('몇 퍼센트까지 채울까요?')
                 change_mode(MODE_ASK_LEVEL)
         elif level_ok:
             selected_level      = level
             voice_confirmed_pct = level
             set_water_level(selected_level)
-            tts(f'{selected_level}퍼센트로 설정했습니다. 물을 따라드릴까요?')
-            # 방금 물을 따라드릴지 물었으므로, 다음 발화는 확인 응답으로 처리한다.
-            # 기존처럼 COMMAND에 남아 있으면 "어 따라 줘"를 새 급수 명령으로 오해해
-            # "현재 설정된 수위는 ... 그대로 하시겠습니까?"가 한 번 더 나오는 중복 현상이 생긴다.
+            tts(f'{selected_level}퍼센트까지 채울까요?')
+            # 주입 여부를 물었으므로 다음 발화는 확인 응답으로 처리한다.
             change_mode(MODE_CONFIRM_LEVEL)
         else:
             stt_fail_count += 1
             log_info(f'명령 인식 실패: "{voice_display_text(text)}"')
             if stt_fail_count >= 2:
                 pct = get_target_pct()
-                hint = (f'현재 목표 수위는 {int(pct)}퍼센트입니다. 물을 따라드릴까요?'
+                hint = (f'설정한 대로 {int(pct)}퍼센트까지 채울까요?'
                         if pct > 0 else
-                        '물 줘, 정수기 어디야, 또는 70퍼센트 따라줘처럼 말씀해 주세요')
+                        '70퍼센트처럼 원하는 수위를 말씀해 주세요.')
                 tts(hint)
                 stt_fail_count = 0
         return True
@@ -1431,16 +1431,16 @@ def voice_loop():
                     if '덕배' in text:
                         tts('멍멍. 부르지마라 ')
                     else:
-                        tts('네 부르셨나요?')
+                        tts('네, 말씀해 주세요.')
                     change_mode(MODE_COMMAND)
 
             # MODE_COMMAND — 모든 명령 지능형 분기
             elif mode == MODE_COMMAND:
                 if not header_printed:
-                    log_header('명령 대기 — 물 줘 / 정수기 어디야 / 70% 따라줘 등')
+                    log_header('명령 대기 — 주입 시작 / 70%로 주입 시작')
                     header_printed = True
                 if elapsed_state > COMMAND_TIMEOUT:
-                    tts('시간이 초과되었습니다')
+                    tts('필요하시면 다시 불러 주세요.')
                     change_mode(MODE_SLEEP)
                     continue
                 text = listen_text(stream, vad_model, MAX_CMD_SEC)
@@ -1457,14 +1457,14 @@ def voice_loop():
                     log_header('수위 확인 대기 — 응/그래/줘 또는 다른 %로 변경')
                     header_printed = True
                 if elapsed_state > LEVEL_TIMEOUT:
-                    tts('시간이 초과되었습니다')
+                    tts('필요하시면 다시 불러 주세요.')
                     change_mode(MODE_SLEEP)
                     continue
                 text = listen_text(stream, vad_model, MAX_CMD_SEC)
                 if not text:
                     continue
                 if detect_cancel_command(text):
-                    tts('취소합니다')
+                    tts('취소했어요.')
                     change_mode(MODE_SLEEP)
                     continue
                 # 새 수위 지정 → 해당 수위로 급수
@@ -1476,7 +1476,7 @@ def voice_loop():
                     selected_level      = level
                     voice_confirmed_pct = level
                     set_water_level(selected_level)
-                    tts(f'{selected_level}퍼센트로 설정하고 급수를 시작합니다')
+                    tts(f'{selected_level}퍼센트까지 채울게요.')
                     _do_start_pour(announce=False)
                     continue
                 # 긍정 응답 → 현재 수위 그대로 급수
@@ -1489,8 +1489,7 @@ def voice_loop():
                     stt_fail_count += 1
                     log_info(f'확인 명령 인식 실패: "{voice_display_text(text)}"')
                     if stt_fail_count >= 2:
-                        pct = get_target_pct()
-                        tts(f'{int(pct)}퍼센트로 진행하려면 응, 다른 수위는 숫자로 말씀해 주세요')
+                        tts('이대로 할까요? 수위를 바꾸려면 숫자를 말씀해 주세요.')
                         stt_fail_count = 0
 
             # MODE_ASK_LEVEL — 수위 미설정 시 수위 질문
@@ -1499,14 +1498,14 @@ def voice_loop():
                     log_header('수위 입력 대기 — 70퍼센트 / 반만 / 가득 등')
                     header_printed = True
                 if elapsed_state > LEVEL_TIMEOUT:
-                    tts('시간이 초과되었습니다')
+                    tts('필요하시면 다시 불러 주세요.')
                     change_mode(MODE_SLEEP)
                     continue
                 text = listen_text(stream, vad_model, MAX_CMD_SEC)
                 if not text:
                     continue
                 if detect_cancel_command(text):
-                    tts('취소합니다')
+                    tts('취소했어요.')
                     change_mode(MODE_SLEEP)
                     continue
                 level_ok, level, level_reason = detect_level_command(text)
@@ -1517,102 +1516,28 @@ def voice_loop():
                     selected_level      = level
                     voice_confirmed_pct = level
                     set_water_level(selected_level)
-                    tts(f'{selected_level}퍼센트로 설정하고 급수를 시작합니다')
+                    tts(f'{selected_level}퍼센트까지 채울게요.')
                     _do_start_pour(announce=False)
                 else:
                     stt_fail_count += 1
                     if stt_fail_count >= 2:
-                        tts('70퍼센트, 반만, 가득 중 하나로 말씀해 주세요')
+                        tts('50퍼센트부터 90퍼센트까지, 10퍼센트 단위로 말씀해 주세요.')
                         stt_fail_count = 0
-
-            # MODE_WAIT_CUP_FOUND — 기존 동일
-            elif mode == MODE_WAIT_CUP_FOUND:
-                if not header_printed:
-                    log_header('컵 찾기 대기 - ESP32 컵 위치 알림 동작 중')
-                    header_printed = True
-                if elapsed_state > CUP_FOUND_TIMEOUT:
-                    cup_locator_stop()
-                    tts('컵 찾기 시간이 초과되었습니다')
-                    change_mode(MODE_SLEEP)
-                    continue
-                if is_cup_found():
-                    log_result('컵 찾음 확인', 'ESP32 초음파 감지 완료')
-                    cup_locator_reset()
-                    tts('컵을 찾았습니다. 정수기 위치를 안내할까요?')
-                    change_mode(MODE_AFTER_CUP_FOUND)
-                    continue
-                time.sleep(CUP_POLL_INTERVAL)
-
-            # MODE_AFTER_CUP_FOUND — 컵을 찾은 뒤 다음 명령 또는 정수기 안내 확인
-            elif mode == MODE_AFTER_CUP_FOUND:
-                if not header_printed:
-                    log_header('컵 찾음 이후 대기 - 응/정수기 위치/물 줘/70퍼센트 등')
-                    header_printed = True
-                if elapsed_state > COMMAND_TIMEOUT:
-                    tts('시간이 초과되었습니다')
-                    change_mode(MODE_SLEEP)
-                    continue
-                text = listen_text(stream, vad_model, MAX_CMD_SEC)
-                if not text:
-                    continue
-                log_info(f'컵 찾음 이후 입력: "{voice_display_text(text)}"')
-
-                level_ok, level, level_reason = detect_level_command(text)
-                has_water   = detect_pour_start_command(text)
-                cmd_loc, _, _ = detect_location_command(text)
-
-                if (not level_ok) and level_reason != 'NONE':
-                    tts(get_level_error_message(level_reason))
-                    continue
-
-                # 사용자가 순수 긍정으로 답하면 정수기 위치 안내 시작.
-                # 단, "70퍼센트로 해줘" 또는 "물 줘"처럼 실제 명령이면 그 명령을 우선 처리한다.
-                if (not level_ok) and (not has_water) and (cmd_loc != 'CUP_LOCATION') and                    (cmd_loc == 'DISPENSER_LOCATION' or detect_yes_command(text)):
-                    log_result('정수기 위치 안내 확인', f'"{voice_display_text(text)}"')
-                    _start_dispenser_guide()
-                    continue
-
-                # 컵 찾은 뒤 "정수기 위치를 안내할까요?"라고 물은 상태에서는
-                # "물 줘"를 다시 확인 질문으로 돌리지 말고 실제 급수 명령으로 처리한다.
-                if has_water and (not level_ok) and get_target_pct() > 0:
-                    log_result('컵 찾음 이후 급수 시작 명령', f'"{voice_display_text(text)}"')
-                    _do_start_pour(announce=True)
-                    continue
-
-                _handle_general_command(text)
-                continue
-
-            # MODE_WAIT_DISPENSER_ARRIVAL — 기존 동일
-            elif mode == MODE_WAIT_DISPENSER_ARRIVAL:
-                if not header_printed:
-                    log_header('정수기 도착 대기 - 초음파 자동 감지 중')
-                    header_printed = True
-                if elapsed_state > ARRIVAL_TIMEOUT:
-                    stop_dispenser_sound()
-                    tts('시간이 초과되었습니다')
-                    change_mode(MODE_SLEEP)
-                    continue
-                if is_dispenser_arrived():
-                    stop_dispenser_sound()
-                    tts('정수기 앞에 도착하셨군요. 급수량을 선택해 주세요')
-                    change_mode(MODE_SELECT_LEVEL)
-                    continue
-                time.sleep(0.05)
 
             # MODE_SELECT_LEVEL — 기존 동일
             elif mode == MODE_SELECT_LEVEL:
                 if not header_printed:
-                    log_header('급수량은 50, 60, 70, 80, 90퍼센트 중 하나로 말해주세요')
+                    log_header('50퍼센트부터 90퍼센트까지, 10퍼센트 단위로 말씀해 주세요.')
                     header_printed = True
                 if elapsed_state > LEVEL_TIMEOUT:
-                    tts('시간이 초과되었습니다')
+                    tts('필요하시면 다시 불러 주세요.')
                     change_mode(MODE_SLEEP)
                     continue
                 text = listen_text(stream, vad_model, MAX_CMD_SEC)
                 if not text:
                     continue
                 if detect_cancel_command(text):
-                    tts('취소합니다')
+                    tts('취소했어요.')
                     change_mode(MODE_SLEEP)
                     continue
                 level_ok, level, level_reason = detect_level_command(text)
@@ -1623,34 +1548,34 @@ def voice_loop():
                     selected_level      = level
                     voice_confirmed_pct = level
                     set_water_level(selected_level)
-                    tts(f'수위를 {selected_level}퍼센트로 설정합니다. 물이 필요하면 물 줘라고 말해주세요')
+                    tts(f'{selected_level}퍼센트로 맞췄어요. 주입 시작이라고 말씀해 주세요.')
                     change_mode(MODE_READY_TO_POUR)
                 elif detect_pour_start_command(text):
-                    tts('먼저 급수량을 선택해 주세요')
+                    tts('몇 퍼센트까지 채울까요?')
                 else:
                     stt_fail_count += 1
                     if stt_fail_count >= 2:
-                        tts('급수량은 50, 60, 70, 80, 90퍼센트 중 하나로 말해주세요')
+                        tts('50퍼센트부터 90퍼센트까지, 10퍼센트 단위로 말씀해 주세요.')
                         stt_fail_count = 0
 
             # MODE_READY_TO_POUR — 기존 동일
             elif mode == MODE_READY_TO_POUR:
                 if not header_printed:
-                    log_header('급수 시작 대기 - 물 줘, 물 따라줘 등을 말하세요')
+                    log_header('주입 대기 — 주입 시작이라고 말씀해 주세요.')
                     header_printed = True
                 if elapsed_state > READY_TIMEOUT:
-                    tts('시간이 초과되었습니다')
+                    tts('필요하시면 다시 불러 주세요.')
                     change_mode(MODE_SLEEP)
                     continue
                 text = listen_text(stream, vad_model, MAX_CMD_SEC)
                 if not text:
                     continue
                 if detect_cancel_command(text):
-                    tts('취소합니다')
+                    tts('취소했어요.')
                     change_mode(MODE_SLEEP)
                     continue
                 if detect_stop_command(text):
-                    tts('급수를 취소합니다')
+                    tts('취소했어요.')
                     change_mode(MODE_SLEEP)
                     continue
                 level_ok, level, level_reason = detect_level_command(text)
@@ -1661,11 +1586,11 @@ def voice_loop():
                     selected_level      = level
                     voice_confirmed_pct = level
                     set_water_level(selected_level)
-                    tts(f'수위를 {selected_level}퍼센트로 다시 설정합니다. 물 줘라고 말해주세요')
+                    tts(f'{selected_level}퍼센트로 바꿨어요. 주입 시작이라고 말씀해 주세요.')
                     continue
                 if detect_pour_start_command(text):
                     if selected_level is None:
-                        tts('먼저 급수량을 선택해 주세요')
+                        tts('몇 퍼센트까지 채울까요?')
                         change_mode(MODE_SELECT_LEVEL)
                     else:
                         log_result('급수 시작 명령 인식', f'"{voice_display_text(text)}"')
@@ -1676,7 +1601,7 @@ def voice_loop():
             # MODE_POURING — 기존 동일
             elif mode == MODE_POURING:
                 if not header_printed:
-                    log_header('급수 중 - 멈춰, 정지, 그만이라고 말하면 즉시 멈춥니다')
+                    log_header('주입 중 — 주입 중지 또는 정지라고 말씀해 주세요.')
                     header_printed = True
                 with _core.lock:
                     still_filling = bool(_core.is_filling)
@@ -1693,7 +1618,7 @@ def voice_loop():
                 if detect_stop_command(text):
                     log_result('급수 정지 명령 인식', f'"{voice_display_text(text)}"')
                     voice_stop_water()
-                    tts('급수를 멈춥니다')
+                    tts('멈췄어요.')
                     selected_level = None
                     change_mode(MODE_SLEEP)
                 else:
@@ -1716,3 +1641,4 @@ def voice_loop():
         _voice_gui_state(active=False, volume=0.0)
         _voice_ready_gui_state(False, '음성인식 재시작 중...')
         log_info(f'음성인식 오디오 스트림 종료 — 활성 voice_loop 수={_vl_count_now}')
+
